@@ -15,6 +15,8 @@ __generated_with = "0.25.2"
 app = marimo.App(width="medium", app_title="SRN and human sequence learning")
 
 with app.setup(hide_code=True):
+    from concurrent.futures import ThreadPoolExecutor
+
     import marimo as mo
     import matplotlib.pyplot as plt
     import numpy as np
@@ -812,27 +814,27 @@ def _():
     return
 
 
-@app.cell(hide_code=True)
-def _():
-    ui_human_hidden = mo.ui.dropdown(["30", "60"], value="60", label="Hidden units in both networks (recomputing can take up to a minute)")
-    ui_human_hidden
-    return (ui_human_hidden,)
+@app.function
+def network_grid(streams, sizes=(15, 30, 60), rates=(0.01, 0.02, 0.05, 0.1, 0.2), seeds=4):
+    """Train the SRN and its memoryless twin on every participant, for each size and learning rate.
 
-
-@app.cell
-def _(streams, ui_human_hidden):
-    RATES, _seeds = (0.01, 0.02, 0.05, 0.1), 4
-
-    def _surprisal(recurrent):
-        """Mean surprisal over networks: (learning rates, participants, trials)."""
+    Returns:
+        surprisal[name, size]: mean over networks, (rates, participants, trials)
+        tail_prob[name, size]: probability given to the right tail in session 10, one per rate
+    """
+    def run(job):
+        name, size = job
         _, prob, _, _ = train(
-            np.repeat(np.tile(streams, (len(RATES), 1)), _seeds, axis=0),
-            n_hidden=int(ui_human_hidden.value), recurrent=recurrent, seed=2,
-            lr=np.repeat(RATES, 6 * _seeds))
-        return -np.log2(np.maximum(prob, 1e-9)).reshape(len(RATES), 6, _seeds, TRIALS).mean(axis=2)
+            np.repeat(np.tile(streams, (len(rates), 1)), seeds, axis=0), n_hidden=size,
+            recurrent=name == "SRN", seed=2, lr=np.repeat(rates, 6 * seeds))
+        shape = (len(rates), 6, seeds, TRIALS)
+        bits = -np.log2(np.maximum(prob, 1e-9)).reshape(shape).mean(axis=2)
+        return bits, prob.reshape(shape)[..., -648:][..., 2::3].mean(axis=(1, 2, 3))
 
-    network_surprisal = {"Network without memory": _surprisal(False), "SRN": _surprisal(True)}
-    return (network_surprisal,)
+    jobs = [(name, size) for size in sizes for name in ("SRN", "Network without memory")]
+    with ThreadPoolExecutor(3) as pool:
+        done = dict(zip(jobs, pool.map(run, jobs)))
+    return {j: d[0] for j, d in done.items()}, {j: d[1] for j, d in done.items()}
 
 
 @app.function
@@ -851,22 +853,6 @@ def counting_surprisal(streams, context, keep, prior=0.5):
             counts[c, item], totals[c] = seen + weight, total + weight
             weight /= keep
     return -np.log2(out)
-
-
-@app.cell
-def _(network_surprisal, streams):
-    _contexts = {
-        "Item recency": lambda s, t: 0,
-        "Previous item": lambda s, t: s[t - 1],
-        "Item two back": lambda s, t: s[t - 2],
-        "Whole triplet": lambda s, t: (s[t - 2], s[t - 1]),
-    }
-    # Every model: (settings, participants, trials)
-    surprisal = {
-        name: np.array([counting_surprisal(streams, c, keep) for keep in (1, 0.99, 0.95, 0.9)])
-        for name, c in _contexts.items()
-    } | network_surprisal
-    return (surprisal,)
 
 
 @app.function
@@ -932,9 +918,21 @@ def simulate_people(data, signal, strength, n_experiments, rng):
 
 
 @app.function
-def compare_with_people(human, surprisal, n_experiments=200):
-    """Everything section 6 reports, from each model's surprisal (settings, participants, trials)."""
+def compare_with_people(human, streams, n_experiments=200):
+    """Train every model on the participants' trials and compute everything section 6 reports."""
     data, tails = rt_data(human), rt_data(human, slot=2)
+    networks, tail_prob = network_grid(streams)
+    contexts = {
+        "Item recency": lambda s, t: 0,
+        "Previous item": lambda s, t: s[t - 1],
+        "Item two back": lambda s, t: s[t - 2],
+        "Whole triplet": lambda s, t: (s[t - 2], s[t - 1]),
+    }
+    # Every model: (settings, participants, trials). The main comparison uses 60 hidden units.
+    surprisal = {
+        name: np.array([counting_surprisal(streams, c, keep) for keep in (1, 0.99, 0.95, 0.9)])
+        for name, c in contexts.items()
+    } | {name: networks[name, 60] for name in ("Network without memory", "SRN")}
     best = {name: choose_setting(data, s) for name, s in surprisal.items()}
     srn, control = best["SRN"], best["Network without memory"]
 
@@ -950,6 +948,20 @@ def compare_with_people(human, surprisal, n_experiments=200):
         beta, se = ols_newey_west(np.column_stack([X, srn[p, t]]), y)
         srn_z.append(beta[-1] / se[-1])
 
+    # The same comparison at every size and learning rate.
+    grid = []
+    for size in (15, 30, 60):
+        rival = choose_setting(data, networks["Network without memory", size])
+        for i, rate in enumerate((0.01, 0.02, 0.05, 0.1, 0.2)):
+            s = networks["SRN", size][i]
+            extra = added_value(data, s, rival)
+            grid.append({
+                "Hidden units": size, "Learning rate": rate,
+                "Tail probability": tail_prob["SRN", size][i],
+                "SRN alone": added_value(data, s).mean(),
+                "SRN added to no-memory network": extra.mean(), "CI half-width": 2.571 * extra.std(ddof=1) / 6**0.5,
+            })
+
     # Repeat the key comparison on simulated people whose speed has a known cause.
     rng = np.random.default_rng(0)
     is_tail = [human.loc[human["participant"] == p + 1, "slot"].to_numpy()[d[0]] == 2 for p, d in enumerate(data)]
@@ -962,14 +974,15 @@ def compare_with_people(human, surprisal, n_experiments=200):
         recovery[f"{world}|all"] = added_value(data, srn, control, people).mean(axis=0)
         people = [y[keep] for y, keep in zip(people, is_tail)]
         recovery[f"{world}|tails"] = added_value(tails, srn, control, people).mean(axis=0)
-    return {"gains": gains, "srn_z": pd.DataFrame({"z": srn_z}), "recovery": pd.DataFrame(recovery)}
+    return {"gains": gains, "srn_z": pd.DataFrame({"z": srn_z}), "recovery": pd.DataFrame(recovery),
+            "grid": pd.DataFrame(grid)}
 
 
 @app.cell
-def _(human, surprisal):
-    results = compare_with_people(human, surprisal)
-    gains, srn_z, recovery = results["gains"], results["srn_z"]["z"], results["recovery"]
-    return gains, recovery, srn_z
+def _(human, streams):
+    results = compare_with_people(human, streams)
+    gains, srn_z, recovery, grid = (results[k] for k in ("gains", "srn_z", "recovery", "grid"))
+    return gains, grid, recovery, srn_z
 
 
 @app.cell(hide_code=True)
@@ -995,7 +1008,7 @@ def _(gains, srn_z):
         _fig,
         mo.md(f"""
     **Taken alone, the SRN looks convincing.** Reaction times rise with its surprisal in
-    {sum(z > 1.96 for z in srn_z)} of 6 participants (z from {min(srn_z):.1f} to {max(srn_z):.1f}).
+    {(srn_z["z"] > 1.96).sum()} of 6 participants (z from {srn_z["z"].min():.1f} to {srn_z["z"].max():.1f}).
 
     **The control removes that reading.** The network without memory cannot represent the head–tail
     rule, yet predicts reaction times about as well ({_m['Network without memory']:.2f}% against
@@ -1060,6 +1073,53 @@ def _(gains, recovery):
     {_detected("SRN, half strength", "all"):.0%} of the time, so a **weak** SRN-like influence cannot be ruled out. Tail
     trials alone are too few to decide: even at full strength they reveal the effect
     {_detected("SRN, full strength", "tails"):.0%} of the time.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ### Does it depend on the settings?
+
+    The 60 hidden units used above were chosen because the SRN learns the rule well with them. Here is
+    the same comparison for three network sizes and five learning rates.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(grid):
+    _fig, _axes = plt.subplots(1, 3, figsize=(10, 3.4))
+    _titles = {"Tail probability": "Does the SRN learn the rule?", "SRN alone": "SRN alone",
+               "SRN added to no-memory network": "SRN added to control"}
+    for _ax, (_col, _title) in zip(_axes, _titles.items()):
+        for _k, (_c, (_size, _d)) in enumerate(zip((BLUES[0], BLUES[1], BLUES[3]), grid.groupby("Hidden units"))):
+            _err = _d["CI half-width"] if _col.startswith("SRN added") else None
+            _ax.errorbar(np.arange(5) + 0.1 * (_k - 1), _d[_col], yerr=_err, color=_c, marker="o", ms=6,
+                         elinewidth=1.2, label=f"{_size} units")
+        _ax.set_xticks(range(5), _d["Learning rate"])
+        _ax.set(title=_title, xlabel="Learning rate", ylabel="Error reduction (%)")
+    _axes[0].set(ylabel="Probability of the right\ntail in session 10", ylim=(0, 1.03))
+    _axes[0].axhline(1 / 3, color=MUTED, lw=1, ls=":")
+    _axes[2].axhline(0, color=MUTED, lw=1)
+    _axes[2].set_ylim(-1, 1)
+    _axes[0].legend(fontsize=8)
+    _fig.tight_layout()
+
+    _extra = grid["SRN added to no-memory network"]
+    _clear = int((_extra - grid["CI half-width"] > 0).sum())
+    _best, _learner = grid.loc[grid["SRN alone"].idxmax()], grid.loc[grid["Tail probability"].idxmax()]
+    mo.vstack([_fig, mo.md(f"""
+    **The conclusion does not depend on the settings.** Across all {len(grid)} combinations, adding the SRN to the
+    control changes the error reduction by {_extra.min():+.2f} to {_extra.max():+.2f} points, and in {_clear} of them is
+    the gain reliably above zero (95% intervals).
+
+    What does depend on them is whether the SRN learns the rule at all, so section 4's success is not
+    automatic. The two goals even pull apart: the settings that fit reaction times best
+    ({_best["Hidden units"]:.0f} units, rate {_best["Learning rate"]}) give the right tail a probability of
+    {_best["Tail probability"]:.2f}, no better than guessing among the three, while the best learner
+    ({_learner["Hidden units"]:.0f} units, rate {_learner["Learning rate"]}) reaches {_learner["Tail probability"]:.2f}.
     """)])
     return
 
@@ -1138,7 +1198,8 @@ def _():
       effect has to be inferred from gradual change, which practice and fatigue also cause. A few
       trials with the wrong tail, or a block with random tails, would measure it directly. Changing
       target positions between sessions would separate learning from pointing.
-    - The network's size and starting weights were not fitted to people. Learning rates were, but
+    - Trying three network sizes and five learning rates did not change the comparison with people.
+      The network's size and starting weights were not fitted to them. Learning rates were, but
       only on participants other than the one being scored.
 
     **References.** Elman (1990), *Finding structure in time*. Gómez (2002), *Variability and
