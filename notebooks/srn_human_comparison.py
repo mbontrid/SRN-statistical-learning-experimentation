@@ -62,9 +62,10 @@ def _():
 
 
 @app.cell(hide_code=True)
-def _(gains, generalisation, human_effects, loss_table):
-    _t = human_effects.set_index("Participant")
-    _n = int(((_t["Tail z"] < -1.96)).sum())
+def _(gains, generalisation, human_effects, human_effects_steady, loss_table):
+    _steady = human_effects_steady["Tail vs head (%)"]
+    _p_early, _p_steady = (stats.ttest_1samp(e["Tail vs head (%)"], 0).pvalue
+                           for e in (human_effects, human_effects_steady))
     _fixed = loss_table.iloc[-1]
     _orig = loss_table.iloc[0]
     _g = gains.mean()
@@ -78,8 +79,11 @@ def _(gains, generalisation, human_effects, loss_table):
        restarts it reaches {_fixed['Right tail out of 3']:.0%}.
     3. **It learns the rule, not a list of triplets.** On head–middle pairs it was never trained on, it
        picks the right tail {generalisation['Right tail out of 3'].iloc[-1]:.0%} of the time.
-    4. **People show the rule less clearly.** Responses to tails sped up more than responses to heads
-       in {_n} of 6 participants, once pointing distance and target position are accounted for.
+    4. **People seem to learn the rule too, but slowly.** Tail responses sped up more than head
+       responses in {(_steady < 0).sum()} of 6 participants, after accounting for pointing distance and
+       target position. This builds over sessions and is absent in the first. The group evidence is
+       moderate: p = {_p_steady:.2f} assuming steady learning, p = {_p_early:.2f} assuming
+       learning is fastest at the start.
     5. **Reaction times do not show that people used an SRN-like memory.** The SRN predicts them
        ({_g['SRN']:.2f}% less error), but so does the same network without memory
        ({_g['Network without memory']:.2f}%). Added on top of that control, the SRN brings no gain
@@ -213,6 +217,10 @@ def _():
     remains is the question of interest: **does the tail speed up faster than the head as practice
     accumulates?** Standard errors allow for correlation between neighbouring trials (Newey–West,
     20 lags).
+
+    The answer depends on how practice is assumed to work, so we show two versions: learning that is
+    fastest at the start (equal gain per *doubling* of practice) and steady learning (equal gain
+    per *session*).
     """)
     return
 
@@ -248,11 +256,15 @@ def ols_newey_west(X, y, lags=20):
 
 
 @app.function
-def practice_effects(human, high=989):
-    """Extra speed-up of middles and tails relative to heads, per doubling of practice."""
+def practice_effects(human, high=989, per="doubling"):
+    """Extra speed-up of middles and tails relative to heads.
+
+    per="doubling" assumes each doubling of practice counts the same, so most learning is early.
+    per="session" assumes every session counts the same.
+    """
     rows = []
     for p, d in usable(human, high=high).groupby("participant"):
-        practice = np.log2(d["t"] + 1)
+        practice = np.log2(d["t"] + 1) if per == "doubling" else d["t"] / 648
         practice = (practice - practice.mean()).to_numpy()
         X = np.column_stack([
             nuisance(d), practice, practice * (d["slot"] == 1), practice * (d["slot"] == 2),
@@ -269,41 +281,100 @@ def practice_effects(human, high=989):
 @app.cell
 def _(human):
     human_effects = practice_effects(human)
-    human_effects_loose = practice_effects(human, high=1500)  # check: a looser RT cut-off
-    return human_effects, human_effects_loose
+    human_effects_steady = practice_effects(human, per="session")
+    human_effects_loose = practice_effects(human, per="session", high=1500)  # looser RT cut-off
+    return human_effects, human_effects_loose, human_effects_steady
 
 
 @app.cell(hide_code=True)
-def _(human_effects, human_effects_loose):
-    _e = human_effects["Tail vs head (%)"]
-    _half = stats.t.ppf(0.975, 5) * _e.std() / np.sqrt(6)
-    _p = stats.ttest_1samp(_e, 0).pvalue
-
-    _fig, _ax = plt.subplots(figsize=(6, 3.1))
-    _y = np.arange(6)[::-1]
-    _ax.axvline(0, color=MUTED, lw=1)
-    _ax.errorbar(_e, _y, xerr=1.96 * human_effects["Tail SE"], fmt="o", ms=8,
-                 color=SLOT_COLOR["Tail"], ecolor=SLOT_COLOR["Tail"], elinewidth=2)
-    _ax.errorbar([_e.mean()], [-1.2], xerr=[_half], fmt="D", ms=8, color=INK, elinewidth=2)
-    _ax.set_yticks([*_y, -1.2], [*human_effects["Participant"], "Mean of 6"])
-    _ax.set(xlabel="Extra change in tail RT per doubling of practice (%)",
-            title="Left of zero: tails speed up more than heads")
-    _ax.grid(axis="y", visible=False)
+def _(human_effects, human_effects_loose, human_effects_steady):
+    _fig, _axes = plt.subplots(1, 2, figsize=(9.5, 3.3), sharey=True)
+    _y, _text = np.arange(6)[::-1], []
+    for _ax, _d, _unit in zip(_axes, (human_effects, human_effects_steady), ("doubling of practice", "session")):
+        _e = _d["Tail vs head (%)"]
+        _half = stats.t.ppf(0.975, 5) * _e.std() / np.sqrt(6)
+        _ax.axvline(0, color=MUTED, lw=1)
+        _ax.errorbar(_e, _y, xerr=1.96 * _d["Tail SE"], fmt="o", ms=8, color=SLOT_COLOR["Tail"], elinewidth=2)
+        _ax.errorbar([_e.mean()], [-1.2], xerr=[_half], fmt="D", ms=8, color=INK, elinewidth=2)
+        _ax.set_yticks([*_y, -1.2], [*_d["Participant"], "Mean of 6"])
+        _ax.set(xlabel="Extra change in tail RT (%)", title=f"Per {_unit}")
+        _ax.grid(axis="y", visible=False)
+        _text.append(f"{_e.mean():.2f}% per {_unit} (95% CI {_e.mean() - _half:.2f} to {_e.mean() + _half:.2f}, "
+                     f"p = {stats.ttest_1samp(_e, 0).pvalue:.3f})")
     _fig.tight_layout()
 
-    _tab = human_effects.drop(columns="Tail SE").round(2)
-    _tab["Tail z, RT < 1500 ms"] = human_effects_loose["Tail z"].round(2)
+    _tab = pd.DataFrame({
+        "Participant": human_effects["Participant"],
+        "Tail z, per doubling": human_effects["Tail z"], "Tail z, per session": human_effects_steady["Tail z"],
+        "Same, RT < 1500 ms": human_effects_loose["Tail z"], "Middle z, per session": human_effects_steady["Middle z"],
+    }).round(2)
+    _n = int((human_effects_steady["Tail z"] < -1.96).sum())
+    _middle = stats.ttest_1samp(human_effects_steady["Middle vs head (%)"], 0).pvalue
     mo.vstack([
         _fig,
         mo.ui.table(_tab, selection=None, show_column_summaries=False),
         mo.md(f"""
-    The tail-specific speed-up is strong in **P1 and P2** and not detectable in the other four. The
-    group mean is {_e.mean():.2f}% per doubling of practice (95% CI {_e.mean() - _half:.2f} to
-    {_e.mean() + _half:.2f}, p = {_p:.2f}), so with six people we cannot claim an effect for people
-    in general. Bars show 95% intervals.
+    Left of zero means tails speed up more than heads; bars are 95% intervals. The group averages are
+    {_text[0]} and {_text[1]}. Counted per session, {(human_effects_steady["Tail vs head (%)"] < 0).sum()} of 6
+    participants lean towards a tail advantage and {_n} are individually clear. Middles, which nothing predicts, show no such gain
+    over heads (p = {_middle:.2f}).
 
-    This tests a *growing* advantage. Learning completed within the first few dozen trials would be
-    partly hidden in each target's baseline speed.
+    The two versions disagree about significance, so this is moderate evidence from six people, not a
+    settled result. The next figure shows why they disagree.
+    """)])
+    return
+
+
+@app.function
+def tail_gap_by_block(human):
+    """Tail minus head log RT in each block, relative to session 10: (participants, 15 blocks).
+
+    Session 1 is split into six blocks of 108 trials; later sessions are one block each.
+    """
+    gaps = []
+    for _, d in usable(human).groupby("participant"):
+        block = np.where(d["session"] == 1, (d["trial"] - 1) // 108, d["session"] + 4)
+        columns = [nuisance(d)]
+        for b in range(14):  # block 14, session 10, is the reference
+            columns += [block == b, (block == b) & (d["slot"] == 1), (block == b) & (d["slot"] == 2)]
+        beta = np.linalg.lstsq(np.column_stack(columns).astype(float), d["log_rt"], rcond=None)[0]
+        gaps.append([*100 * beta[-42:].reshape(14, 3)[:, 2], 0.0])
+    return np.array(gaps)
+
+
+@app.cell
+def _(human):
+    tail_gaps = tail_gap_by_block(human)
+    first_session_effects = practice_effects(human[human["session"] == 1])
+    return first_session_effects, tail_gaps
+
+
+@app.cell(hide_code=True)
+def _(first_session_effects, tail_gaps):
+    _x = np.array([*(np.arange(6) + 0.5) / 6, *np.arange(1.5, 10)]) + 0.5
+    _mean = tail_gaps.mean(axis=0)
+    _half = stats.t.ppf(0.975, 5) * tail_gaps.std(axis=0, ddof=1) / np.sqrt(6)
+    _fig, _ax = plt.subplots(figsize=(8, 3.5))
+    _ax.axvspan(0.5, 1.5, color="#f3f3f3", lw=0)
+    _ax.axhline(0, color=MUTED, lw=1)
+    _ax.plot(_x, tail_gaps.T, color=SLOT_COLOR["Tail"], lw=1, alpha=0.4)
+    _ax.errorbar(_x, _mean, yerr=_half, color=INK, marker="o", ms=5, elinewidth=1.2)
+    _ax.annotate("session 1,\nin six parts", (1, -15), ha="center", va="top", fontsize=8, color=MUTED)
+    _ax.set(xticks=range(1, 11), ylim=(-19, 20), xlabel="Session", ylabel="Tail minus head RT,\nrelative to session 10 (%)",
+            title="The tail advantage builds up late, not in the first session")
+    _fig.tight_layout()
+
+    _e = first_session_effects["Tail vs head (%)"]
+    mo.vstack([_fig, mo.md(f"""
+    Did people learn the rule in the first few minutes, too early for the test above to notice? It does not
+    look like it. Within session 1 the tail gains nothing on the head ({_e.mean():+.2f}% per doubling of
+    practice, p = {stats.ttest_1samp(_e, 0).pvalue:.2f}), and the gap to its final level is still open in
+    sessions 2 and 3. It closes gradually afterwards. Thin lines are participants; black is the mean
+    with 95% intervals.
+
+    That late build-up is why the per-doubling version finds less: it gives most weight to the first
+    session, where nothing happens. The per-session version was added after seeing this, so it needs
+    confirming with new data.
     """)])
     return
 
@@ -948,8 +1019,8 @@ def _():
       it as a general rule. Its earlier failure came from the loss function and the restarts.
     - **These reaction times cannot tell us whether people learn like an SRN.** They fit
       the SRN no better than a network that is unable to learn the rule.
-    - **Six participants** support statements about individuals, not a population. Two of them show a
-      clear tail-specific speed-up.
+    - **People probably do pick up the rule, over several sessions.** The evidence rests on six
+      participants and on how practice is modelled, so it needs a replication.
     - **The design limits what reaction times can show.** The rule is never broken, so its
       effect has to be inferred from gradual change, which practice and fatigue also cause. A few
       trials with the wrong tail, or a block with random tails, would measure it directly. Changing
