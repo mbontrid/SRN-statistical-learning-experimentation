@@ -215,3 +215,6 @@ __marimo__/
 
 # MyST build outputs
 _build
+
+# exported site
+_site/

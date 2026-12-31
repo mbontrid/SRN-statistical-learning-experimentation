@@ -4,10 +4,8 @@
 #     "marimo>=0.20",
 #     "matplotlib>=3.10",
 #     "numpy>=2.4",
-#     "openpyxl>=3.1.5",
 #     "pandas>=3.0",
 #     "scipy>=1.17",
-#     "xlrd>=2.0.2",
 # ]
 # ///
 
@@ -16,9 +14,7 @@ import marimo
 __generated_with = "0.25.2"
 app = marimo.App(width="medium", app_title="SRN and human sequence learning")
 
-with app.setup:
-    from pathlib import Path
-
+with app.setup(hide_code=True):
     import marimo as mo
     import matplotlib.pyplot as plt
     import numpy as np
@@ -57,6 +53,10 @@ def _():
 
     This notebook gives an Elman simple recurrent network (SRN) the same trials in the same
     order, then compares it with the reaction times people produced.
+
+    *Reading online?* The controls only respond in the
+    [interactive version](https://mbontrid.github.io/SRN-statistical-learning-experimentation/interactive/),
+    which runs in your browser and takes a few minutes to get ready.
     """)
     return
 
@@ -94,7 +94,7 @@ def _():
     ## 1. The data
 
     `Results_TR_24.xls` holds 38,880 clicks with their reaction times. The trial counter restarts
-    every 648 rows, giving 60 runs, and the project's loader treats each run as a separate subject.
+    every 648 rows, giving 60 runs, and the project's first loader treated each run as a separate subject.
 
     The click coordinates let us check that. Each letter stands for a screen position, and that
     assignment was drawn separately for each participant. Runs by the same person should
@@ -105,15 +105,13 @@ def _():
 
 @app.cell
 def _():
-    data_dir = mo.notebook_dir().parent / "data" / "input"
+    # Tidy files made from the lab's Excel files by `uv run srn-data` (see src/srn/data.py).
+    # notebook_location() is a folder on disk, or a web address on the published site.
+    data_dir = mo.notebook_location() / "public"
 
-    trials = pd.read_excel(
-        data_dir / "Results_TR_24.xls", sheet_name="data",
-        usecols=["Trial", "ResponseLabel", "Time", "x", "y"],
-    ).rename(columns={"Time": "rt"})
-    trials["label"] = trials.pop("ResponseLabel").astype(str)  # one label is the number 0
-    trials["run"] = (trials["Trial"] == 1).cumsum() - 1
-    trials["slot"] = (trials["Trial"] - 1) % 3
+    trials = pd.read_csv(str(data_dir / "tr24.csv"), dtype={"label": str})
+    trials["run"] = (trials["trial"] == 1).cumsum() - 1
+    trials["slot"] = (trials["trial"] - 1) % 3
 
     # Where each letter sat on screen in each run: the median click position.
     positions = trials.groupby(["run", "label"])[["x", "y"]].median().unstack("label").to_numpy()
@@ -148,10 +146,9 @@ def _(same_layout, trials):
 def _(same_layout, trials):
     # Fail loudly if the file ever stops matching the design described above.
     assert (same_layout == (np.arange(60)[:, None] // 10 == np.arange(60) // 10)).all()
+    assert (trials["participant"] == trials["run"] // 10 + 1).all()
 
     human = trials.copy()
-    human["participant"] = human["run"] // 10 + 1
-    human["session"] = human["run"] % 10 + 1
     human["t"] = human.groupby("participant").cumcount()
 
     # Target position (median click) and the path from the previous target.
@@ -223,7 +220,7 @@ def _():
 @app.function
 def usable(human, low=150, high=989):
     """Trials kept for reaction-time analysis. 989 ms is the lab's own cut-off."""
-    keep = human["rt"].between(low, high) & (human["Trial"] > 3)
+    keep = human["rt"].between(low, high) & (human["trial"] > 3)
     return human[keep].assign(log_rt=lambda d: np.log(d["rt"]))
 
 
@@ -233,7 +230,7 @@ def nuisance(d):
     dummies = [pd.get_dummies(d[c]).iloc[:, 1:].to_numpy(float) for c in ("label", "session")]
     return np.column_stack([
         np.ones(len(d)), *dummies, np.log(d["distance"]), d["distance"] / 300,
-        d["dir_x"], d["dir_y"], np.log(d["Trial"]), d["repeat"],
+        d["dir_x"], d["dir_y"], np.log(d["trial"]), d["repeat"],
     ])
 
 
@@ -806,7 +803,7 @@ def _(human, surprisal):
         d = usable(human)
         d = d if slot is None else d[d["slot"] == slot]
         return [(g["t"].to_numpy(), nuisance(g), g["log_rt"].to_numpy(),
-                 (g["Trial"].to_numpy() - 1) * 5 // 648) for _, g in d.groupby("participant")]
+                 (g["trial"].to_numpy() - 1) * 5 // 648) for _, g in d.groupby("participant")]
 
     _all, _tails = _make(), _make(slot=2)
 
@@ -900,10 +897,10 @@ def _():
 
 @app.cell
 def _(data_dir):
-    _raw = pd.read_excel(data_dir / "stim_Learning_S1.xlsx", usecols=["Sequence_id", "Sequence"])
-    _items = _raw["Sequence"].to_numpy() - 1
-    _start = int((_raw["Sequence_id"] < 200).sum())  # words 101-104 come first, then 201-204
-    assert (_raw["Sequence_id"].iloc[_start:] > 200).all()
+    _raw = pd.read_csv(str(data_dir / "stim_s1.csv"))
+    _items = _raw["item"].to_numpy() - 1
+    _start = int((_raw["language"] == 1).sum())
+    assert (_raw["language"].iloc[_start:] == 2).all()
 
     _n = 24
     _settings = dict(n_symbols=12, n_hidden=60, lr=0.05)

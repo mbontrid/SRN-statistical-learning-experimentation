@@ -1,26 +1,33 @@
 [project]
 name = "srn-statistical-learning-experimentation"
 version = "0.1.0"
-description = "Experimentation (playground) of simple recursive network in the domain of human statistical learning."
+description = "Comparing simple recurrent networks with human statistical learning of sequences."
 readme = "README.md"
+authors = [
+    { name = "Milan Bontridder", email = "119121532+mbontrid@users.noreply.github.com" }
+]
 requires-python = ">=3.12"
 dependencies = [
-  "ipywidgets>=8.1.8",
-  "jupyter-book>=2.1.4",
-  "matplotlib>=3.10.9",
-  "numpy>=2.4.2",
-  "numpyarray-to-latex>=0.1.0",
-  "openpyxl>=3.1.5",
-  "pandas>=3.0.1",
-  "scikit-learn>=1.8.0",
-  "scipy>=1.17.1",
-  "torch>=2.10.0",
-  "tqdm>=4.67.3",
-  "xlrd>=2.0.2",
+    "marimo>=0.25",
+    "matplotlib>=3.10",
+    "numpy>=2.4",
+    "pandas>=3.0",
+    "python-calamine>=0.3",
+    "scipy>=1.17",
 ]
 
-[tool.uv]
-dev-dependencies = ["debugpy>=1.8.20", "pytest>=9.0.2"]
+[project.scripts]
+srn-data = "srn.data:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[dependency-groups]
+dev = ["pytest>=9.0"]
+
+[build-system]
+requires = ["uv_build>=0.13.14,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "srn"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
