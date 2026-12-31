@@ -62,13 +62,22 @@ def _():
 
 
 @app.cell(hide_code=True)
-def _(gains, generalisation, human_effects, human_effects_steady, loss_table):
+def _(
+    gains,
+    generalisation,
+    human_effects,
+    human_effects_steady,
+    loss_table,
+    recovery,
+):
     _steady = human_effects_steady["Tail vs head (%)"]
     _p_early, _p_steady = (stats.ttest_1samp(e["Tail vs head (%)"], 0).pvalue
                            for e in (human_effects, human_effects_steady))
     _fixed = loss_table.iloc[-1]
     _orig = loss_table.iloc[0]
     _g = gains.mean()
+    _power = {s: (recovery[f"SRN, {s} strength|all"] > recovery["No memory|all"].quantile(0.95)).mean()
+              for s in ("half", "full")}
     mo.callout(mo.md(f"""
     **Main results** (these numbers are computed below)
 
@@ -87,7 +96,9 @@ def _(gains, generalisation, human_effects, human_effects_steady, loss_table):
     5. **Reaction times do not show that people used an SRN-like memory.** The SRN predicts them
        ({_g['SRN']:.2f}% less error), but so does the same network without memory
        ({_g['Network without memory']:.2f}%). Added on top of that control, the SRN brings no gain
-       (error reduction {_g['SRN, added to no-memory network']:+.2f}%).
+       (error reduction {_g['SRN, added to no-memory network']:+.2f}%). Simulated data show the test would
+       catch an SRN-driven effect of the expected size {_power['full']:.0%} of the time, but one half as
+       large only {_power['half']:.0%} of the time.
     """), kind="info")
     return
 
@@ -858,54 +869,107 @@ def _(network_surprisal, streams):
     return (surprisal,)
 
 
-@app.cell
-def _(human, surprisal):
-    def _fold_error(X, y, fold):
-        """Squared error on held-out fifths, from per-fold cross-products."""
-        parts = [(X[fold == k], y[fold == k]) for k in range(5)]
-        xx, xy = [a.T @ a for a, _ in parts], [a.T @ b for a, b in parts]
-        error = 0.0
-        for k, (a, b) in enumerate(parts):
-            beta = np.linalg.lstsq(sum(xx) - xx[k], sum(xy) - xy[k], rcond=None)[0]
-            error += ((b - a @ beta) ** 2).sum()
-        return error
+@app.function
+def rt_data(human, slot=None):
+    """Per participant: trial number, nuisance predictors, log RT and cross-validation fold."""
+    d = usable(human)
+    d = d if slot is None else d[d["slot"] == slot]
+    return [(g["t"].to_numpy(), nuisance(g), g["log_rt"].to_numpy(),
+             (g["trial"].to_numpy() - 1) * 5 // 648) for _, g in d.groupby("participant")]
 
-    def _make(slot=None):
-        d = usable(human)
-        d = d if slot is None else d[d["slot"] == slot]
-        return [(g["t"].to_numpy(), nuisance(g), g["log_rt"].to_numpy(),
-                 (g["trial"].to_numpy() - 1) * 5 // 648) for _, g in d.groupby("participant")]
 
-    _all, _tails = _make(), _make(slot=2)
+@app.function
+def cv_error(X, Y, fold):
+    """Squared error on held-out fifths, for one or many columns of outcomes Y."""
+    parts = [(X[fold == k], Y[fold == k]) for k in range(5)]
+    xx, xy = [a.T @ a for a, _ in parts], [a.T @ b for a, b in parts]
+    error = 0.0
+    for k, (a, b) in enumerate(parts):
+        beta = np.linalg.lstsq(sum(xx) - xx[k], sum(xy) - xy[k], rcond=None)[0]
+        error = error + ((b - a @ beta) ** 2).sum(axis=0)
+    return error
 
-    def _gain(new, old=None, data=_all):
-        """% drop in held-out error from adding predictor new, per participant."""
-        out = []
-        for p, (t, X, y, fold) in enumerate(data):
-            base = X if old is None else np.column_stack([X, old[p, t]])
-            out.append(100 * (1 - _fold_error(np.column_stack([base, new[p, t]]), y, fold)
-                              / _fold_error(base, y, fold)))
-        return np.array(out)
 
-    # Choose each participant's setting from the other five participants.
-    _best = {}
-    for _name, _s in surprisal.items():
-        _g = np.array([_gain(v) for v in _s])
-        _pick = [np.delete(_g, p, axis=1).mean(axis=1).argmax() for p in range(6)]
-        _best[_name] = np.array([_s[_pick[p], p] for p in range(6)])
+@app.function
+def added_value(data, new, old=None, outcomes=None):
+    """% drop in held-out error from adding predictor new, per participant.
+
+    new and old are (participants, trials). outcomes replaces the real reaction times, with one
+    column per simulated experiment.
+    """
+    out = []
+    for p, (t, X, y, fold) in enumerate(data):
+        y = y if outcomes is None else outcomes[p]
+        base = X if old is None else np.column_stack([X, old[p, t]])
+        out.append(100 * (1 - cv_error(np.column_stack([base, new[p, t]]), y, fold) / cv_error(base, y, fold)))
+    return np.array(out)
+
+
+@app.function
+def choose_setting(data, candidates):
+    """For each participant, the candidate that works best for the other five."""
+    gain = np.array([added_value(data, c) for c in candidates])
+    best = [np.delete(gain, p, axis=1).mean(axis=1).argmax() for p in range(6)]
+    return np.array([candidates[best[p], p] for p in range(6)])
+
+
+@app.function
+def simulate_people(data, signal, strength, n_experiments, rng):
+    """Reaction times of people whose speed truly depends on signal.
+
+    The effect is strength times the size fitted to the real data. The noise is each person's real
+    residuals, shifted in time by a random amount, which keeps its autocorrelation.
+    """
+    outcomes = []
+    for p, (t, X, y, _) in enumerate(data):
+        design = np.column_stack([X, signal[p, t]])
+        beta = np.linalg.lstsq(design, y, rcond=None)[0]
+        noise = y - design @ beta
+        mean = X @ beta[:-1] + strength * beta[-1] * signal[p, t]
+        outcomes.append(np.column_stack(
+            [mean + np.roll(noise, rng.integers(len(noise))) for _ in range(n_experiments)]))
+    return outcomes
+
+
+@app.function
+def compare_with_people(human, surprisal, n_experiments=200):
+    """Everything section 6 reports, from each model's surprisal (settings, participants, trials)."""
+    data, tails = rt_data(human), rt_data(human, slot=2)
+    best = {name: choose_setting(data, s) for name, s in surprisal.items()}
+    srn, control = best["SRN"], best["Network without memory"]
 
     gains = pd.DataFrame(
-        {name: _gain(s) for name, s in _best.items()} | {
-            "SRN, added to item recency": _gain(_best["SRN"], _best["Item recency"]),
-            "SRN, added to no-memory network": _gain(_best["SRN"], _best["Network without memory"]),
-            "Same, tail trials only": _gain(_best["SRN"], _best["Network without memory"], _tails),
+        {name: added_value(data, s) for name, s in best.items()} | {
+            "SRN, added to item recency": added_value(data, srn, best["Item recency"]),
+            "SRN, added to no-memory network": added_value(data, srn, control),
+            "Same, tail trials only": added_value(tails, srn, control),
         }, index=[f"P{p}" for p in range(1, 7)])
 
     srn_z = []
-    for _p, (_t, _X, _y, _) in enumerate(_all):
-        _b, _se = ols_newey_west(np.column_stack([_X, _best["SRN"][_p, _t]]), _y)
-        srn_z.append(_b[-1] / _se[-1])
-    return gains, srn_z
+    for p, (t, X, y, _) in enumerate(data):
+        beta, se = ols_newey_west(np.column_stack([X, srn[p, t]]), y)
+        srn_z.append(beta[-1] / se[-1])
+
+    # Repeat the key comparison on simulated people whose speed has a known cause.
+    rng = np.random.default_rng(0)
+    is_tail = [human.loc[human["participant"] == p + 1, "slot"].to_numpy()[d[0]] == 2 for p, d in enumerate(data)]
+    recovery = {}
+    for world, signal, strength in (
+        ("No memory", control, 1), ("SRN, half strength", srn, 0.5),
+        ("SRN, full strength", srn, 1), ("SRN, double strength", srn, 2),
+    ):
+        people = simulate_people(data, signal, strength, n_experiments, rng)
+        recovery[f"{world}|all"] = added_value(data, srn, control, people).mean(axis=0)
+        people = [y[keep] for y, keep in zip(people, is_tail)]
+        recovery[f"{world}|tails"] = added_value(tails, srn, control, people).mean(axis=0)
+    return {"gains": gains, "srn_z": pd.DataFrame({"z": srn_z}), "recovery": pd.DataFrame(recovery)}
+
+
+@app.cell
+def _(human, surprisal):
+    results = compare_with_people(human, surprisal)
+    gains, srn_z, recovery = results["gains"], results["srn_z"]["z"], results["recovery"]
+    return gains, recovery, srn_z
 
 
 @app.cell(hide_code=True)
@@ -949,6 +1013,54 @@ def _(gains, srn_z):
         mo.accordion({"Values per participant": mo.ui.table(
             gains.T.round(2).rename_axis("Model").reset_index(), selection=None, show_column_summaries=False)}),
     ])
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ### Would we have noticed?
+
+    Finding no gain only means something if the analysis could have found one. So we invent people
+    whose reaction times really are driven by a known model, using the participants' own trials and
+    noise, and run the same comparison on them: 200 simulated experiments of six people for each case.
+    "Full strength" means the SRN affects their speed as strongly as its fit to the real data suggests
+    when no other model competes.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(gains, recovery):
+    _observed = {"all": gains["SRN, added to no-memory network"].mean(), "tails": gains["Same, tail trials only"].mean()}
+    _worlds = list(dict.fromkeys(c.split("|")[0] for c in recovery))
+    _fig, _axes = plt.subplots(1, 2, figsize=(9.5, 2.9), sharey=True)
+    for _ax, _which, _title in zip(_axes, ("all", "tails"), ("All trials", "Tail trials only")):
+        for _i, _w in enumerate(_worlds):
+            _lo, _mid, _hi = recovery[f"{_w}|{_which}"].quantile([0.05, 0.5, 0.95])
+            _ax.plot([_lo, _hi], [-_i, -_i], color="#338ced", lw=6, alpha=0.45, solid_capstyle="round")
+            _ax.plot(_mid, -_i, "o", ms=8, color="#1b64be")
+        _ax.axvline(_observed[_which], color=INK, lw=1.5, ls="--")
+        _ax.set(title=_title, xlabel="Error reduction from adding the SRN (%)", ylim=(-3.6, 0.6))
+        _ax.set_yticks(-np.arange(4), _worlds); _ax.grid(axis="y", visible=False)
+    _axes[0].annotate("real data", (_observed["all"], 0.42), xytext=(6, 0), textcoords="offset points", fontsize=8, va="center")
+    _fig.tight_layout()
+
+    def _detected(world, which):
+        """Share of experiments beyond 95% of those simulated without memory."""
+        return (recovery[f"{world}|{which}"] > recovery[f"No memory|{which}"].quantile(0.95)).mean()
+
+    mo.vstack([_fig, mo.md(f"""
+    Bars cover 90% of simulated experiments. If people's speed followed the SRN at **full strength, the
+    analysis would notice {_detected("SRN, full strength", "all"):.0%} of the time**, and
+    {(recovery["SRN, full strength|all"] <= _observed["all"]).mean():.0%} of those experiments give a result as low as
+    the real one. The real data look like people whose speed follows the network without memory.
+
+    The check also shows the limits. At half strength the effect is found only
+    {_detected("SRN, half strength", "all"):.0%} of the time, so a **weak** SRN-like influence cannot be ruled out. Tail
+    trials alone are too few to decide: even at full strength they reveal the effect
+    {_detected("SRN, full strength", "tails"):.0%} of the time.
+    """)])
     return
 
 
@@ -1017,8 +1129,9 @@ def _():
 
     - **The SRN is able to learn this task** from the same input a participant received, and learns
       it as a general rule. Its earlier failure came from the loss function and the restarts.
-    - **These reaction times cannot tell us whether people learn like an SRN.** They fit
-      the SRN no better than a network that is unable to learn the rule.
+    - **People's reaction times do not follow this SRN's expectations** beyond what a network unable
+      to learn the rule already explains. A strong influence would have been detected; a weak one
+      might not. This concerns the SRN as built here, not every kind of sequence memory.
     - **People probably do pick up the rule, over several sessions.** The evidence rests on six
       participants and on how practice is modelled, so it needs a replication.
     - **The design limits what reaction times can show.** The rule is never broken, so its
