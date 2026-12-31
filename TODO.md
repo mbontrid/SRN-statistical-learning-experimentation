@@ -1,22 +1,12 @@
 # TODO
 
-## interface
-
-
-- [x] set google colab and jupyter book with github.
-- [x] Hide widgets if notebook in a static environment.
-- [x] hide code cell in notebook and google colab (if superfluous code)
-- [x] arrange parameters in widgets
-- [ ] make myst jupyter book show output
-
-
 ## Model
 
-- [ ] Implement a loss for each item in data (head, emb * x, tail)
+- [ ] Report the loss separately for each slot (head, middle, tail)
+- [ ] Add a chunking model (PARSER, Perruchet & Vinter 1998) and compare it with the SRN
 
-## Sequence data
-- [x] generate all possible tuples and make a ceiling if too much
-- [x] add seed for sequence generation
-- [x] Make selectable number of sequences
-- [x] add possibility of loading data Arato
-- [x] widgets for generating sequences
+## Experiment
+
+- [ ] Include trials that break the head-tail rule, or a block with random tails
+- [ ] Change target positions between sessions, to separate learning from pointing
+- [ ] Collect or add reaction times for `stim_Learning_S1.xlsx`
