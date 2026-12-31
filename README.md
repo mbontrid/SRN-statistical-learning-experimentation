@@ -6,7 +6,7 @@ Elman SRN on the same trials that participants saw, and compares it with their r
 **[Read the notebook online](https://mbontrid.github.io/SRN-statistical-learning-experimentation/)**:
 all results, nothing to install. To change the settings, open the
 [interactive version](https://mbontrid.github.io/SRN-statistical-learning-experimentation/interactive/),
-which runs entirely in your browser and takes a few minutes to get ready.
+which runs entirely in your browser and takes a minute or two to get ready.
 
 Related paper: [Chunking or not chunking? How do we find words in artificial language learning?](https://psycnet.apa.org/record/2013-13580-007)
 
@@ -61,10 +61,13 @@ Every push to `main` runs the tests and publishes the notebook to GitHub Pages, 
 To preview the site before pushing:
 
 ```bash
-uv run marimo export html notebooks/srn_human_comparison.py -o _site/index.html --force
+SRN_SAVE_RESULTS=1 uv run marimo export html notebooks/srn_human_comparison.py -o _site/index.html --force
 uv run marimo export html-wasm notebooks/srn_human_comparison.py -o _site/interactive --mode run
 uv run python -m http.server --directory _site
 ```
+
+The first command also saves the results of the slowest section, which the interactive version loads
+instead of recomputing. Run it first.
 
 Then open <http://localhost:8000>. Opening `index.html` directly does not work.
 

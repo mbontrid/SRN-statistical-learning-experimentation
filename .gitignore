@@ -14,6 +14,7 @@ __marimo__/
 _site/
 _build/
 data/output/
+notebooks/public/results/
 
 # Editors, office locks and local settings
 .vscode/

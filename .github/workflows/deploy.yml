@@ -25,7 +25,7 @@ jobs:
       - run: uv run pytest
       - run: uv run marimo check notebooks/srn_human_comparison.py
       - name: Export the finished page
-        run: uv run marimo export html notebooks/srn_human_comparison.py -o _site/index.html --force
+        run: SRN_SAVE_RESULTS=1 uv run marimo export html notebooks/srn_human_comparison.py -o _site/index.html --force
       - name: Export the interactive version
         run: uv run marimo export html-wasm notebooks/srn_human_comparison.py -o _site/interactive --mode run
       - uses: actions/upload-pages-artifact@v3

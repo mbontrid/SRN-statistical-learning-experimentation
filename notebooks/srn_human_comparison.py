@@ -15,6 +15,8 @@ __generated_with = "0.25.2"
 app = marimo.App(width="medium", app_title="SRN and human sequence learning")
 
 with app.setup(hide_code=True):
+    import os
+    import sys
     from concurrent.futures import ThreadPoolExecutor
 
     import marimo as mo
@@ -58,7 +60,7 @@ def _():
 
     *Reading online?* The controls only respond in the
     [interactive version](https://mbontrid.github.io/SRN-statistical-learning-experimentation/interactive/),
-    which runs in your browser and takes a few minutes to get ready.
+    which runs in your browser and takes a minute or two to get ready.
     """)
     return
 
@@ -978,10 +980,28 @@ def compare_with_people(human, streams, n_experiments=200):
             "grid": pd.DataFrame(grid)}
 
 
+@app.cell(hide_code=True)
+def _():
+    # Section 6 is slow in a browser, so the online version starts from results saved when the
+    # site was built. Everywhere else they are always computed.
+    in_browser = sys.platform == "emscripten"
+    ui_recompute = mo.ui.run_button(label="Recompute this section in the browser (several minutes)")
+    mo.vstack([mo.md("*This section shows results saved when the site was built.*"), ui_recompute]) if in_browser else None
+    return in_browser, ui_recompute
+
+
 @app.cell
-def _(human, streams):
-    results = compare_with_people(human, streams)
-    gains, srn_z, recovery, grid = (results[k] for k in ("gains", "srn_z", "recovery", "grid"))
+def _(data_dir, human, in_browser, streams, ui_recompute):
+    _tables, _folder = ("gains", "srn_z", "recovery", "grid"), data_dir / "results"
+    if in_browser and not ui_recompute.value:
+        results = {k: pd.read_csv(str(_folder / f"{k}.csv"), index_col=0) for k in _tables}
+    else:
+        results = compare_with_people(human, streams)
+    if os.environ.get("SRN_SAVE_RESULTS"):  # set when building the site
+        _folder.mkdir(exist_ok=True)
+        for _k in _tables:
+            results[_k].to_csv(_folder / f"{_k}.csv")
+    gains, srn_z, recovery, grid = (results[k] for k in _tables)
     return gains, grid, recovery, srn_z
 
 
